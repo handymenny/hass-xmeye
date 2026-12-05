@@ -42,11 +42,12 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from . import debuglog
-from .const import DOMAIN, STREAM_MAIN
+from .const import CONF_PREFER_RSA_LOGIN, DOMAIN, STREAM_MAIN
 from .xmeyelib import (
     ArchiveStream,
     FrameType,
     LiveStream,
+    LoginFailed,
     MediaClock,
     MediaFrame,
     StreamType,
@@ -186,6 +187,7 @@ class XmeyePlaybackView(HomeAssistantView):
                     username=entry.data["username"],
                     password=entry.data["password"],
                     port=entry.data["port"],
+                    prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
                     channel=channel_index,
                 )
                 archive.stream_index = stream_index
@@ -271,6 +273,8 @@ class _VideoSession:
         self.queue = queue
         self.pumps: dict[int, asyncio.Task] = {}
         self.streams: dict[int, StreamType] = {}
+        self._login_lock = asyncio.Lock()
+        self._auth_blocked_reason: str | None = None
 
     def _note(self, source: str, detail: str) -> None:
         debuglog.note(self.hass, source, detail)
@@ -368,6 +372,16 @@ class _VideoSession:
                 reason = "ended"
             except asyncio.CancelledError:
                 raise
+            except LoginFailed as err:
+                detail = str(err) or err.__class__.__name__
+                _LOGGER.warning(
+                    "Multiplex channel %s login rejected; not retrying: %s",
+                    channel,
+                    detail,
+                )
+                self._note(f"channel {channel}", f"login rejected; retries stopped: {detail}")
+                await self._say(channel, "failed", detail)
+                return
             except TimeoutError:
                 reason = "silent"
             except (XmeyeError, ConnectionResetError, OSError) as err:
@@ -403,6 +417,7 @@ class _VideoSession:
             username=entry.data["username"],
             password=entry.data["password"],
             port=entry.data["port"],
+            prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
             channel=channel,
             stream=self.streams.get(channel, StreamType.EXTRA1),
         )
@@ -411,7 +426,14 @@ class _VideoSession:
         waited = 0
         stalled = 0
         try:
-            await stream.start()
+            async with self._login_lock:
+                if self._auth_blocked_reason is not None:
+                    raise LoginFailed(self._auth_blocked_reason)
+                try:
+                    await stream.start()
+                except LoginFailed as err:
+                    self._auth_blocked_reason = str(err)
+                    raise
             frames = stream.frames()
             while True:
                 # FRAME_TIMEOUT was declared for this and never applied here: a

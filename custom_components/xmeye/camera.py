@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    CONF_PREFER_RSA_LOGIN,
     CONF_RTSP_PORT,
     CONF_STREAM,
     CONF_USE_RTSP,
@@ -120,6 +121,7 @@ class XmeyeCamera(XmeyeChannelEntity, Camera):
             password=entry.data["password"],
             port=entry.data["port"],
             channel=self.channel,
+            prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
             # Take the frame from the same stream this camera shows, otherwise
             # the snapshot and the video would disagree.
             sub_stream=self.stream_name == STREAM_SUB,

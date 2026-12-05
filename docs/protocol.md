@@ -43,7 +43,7 @@ Twenty bytes of header, little-endian throughout.
 ```
 offset  size  field
 0       1     0xFF (magic)
-1       1     version (0)
+1       1     channel (0 for ordinary packets)
 2       2     reserved
 4       4     SessionID
 8       4     sequence number
@@ -80,9 +80,39 @@ A successful reply looks like:
 ```
 
 `AliveInterval: 21` means KeepAlive (msgid 1006) must be sent about every 20
-seconds or the session drops. `DataUseAES: false` means **no AES or RSA key
-exchange is involved** — implementations that build one are solving a problem
-this firmware does not have.
+seconds or the session drops. Older firmware accepts this login directly.
+Use the `SessionID` in the login JSON for subsequent requests; some recorders
+do not include it in the login response header.
+
+On newer Xiongmai firmware, the same request can return `Ret: 124`, meaning
+that its password-encryption algorithm is unsupported; it is not evidence of
+an incorrect password. For that response, the client sends `OPMonitor Claim`
+(1413) using header `SessionID=0x0001869F`, `Channel=1`, and `TotalPkt=0x63`.
+The JSON session is `"0x000001869f"`. The 1414 response is normally
+base64-encoded AES-128-CBC with a zero IV, using the pre-login Sofia key.
+Payloads may use PKCS#7 or device-specific NUL padding; some firmware returns
+the JSON in plaintext. Its `PublicKey` is an RSA modulus and exponent in
+hexadecimal.
+
+The client encrypts the username, Sofia password hash, and a fresh random
+16-character `CommunicateKey` with that public key using RSA PKCS#1 v1.5, then
+sends msgid 1000 with `LoginType: "DVRIP-Web"` and the outer JSON in
+plaintext. By default, this RSA exchange is only attempted for `Ret: 124`;
+other legacy login errors are returned unchanged. Clients may opt to start
+with the RSA claim and skip the initial legacy login.
+
+Some firmware advertises `AES` or `AESV2` in the claim's `DataEncryptionType`
+but returns `DataUseAES: false` in the login response. For those devices, use
+the claim capability and `NotEncryptMsgID` list to configure the session:
+control packets use channel 1, and encrypted requests AES-encrypt compact JSON
+without its JSON terminator, then append one NUL after the Base64 ciphertext.
+
+Successful authentication does not guarantee every information command is
+available. Some firmware returns `Ret: 102` for `SystemInfo`, `WorkState`, or
+`StorageInfo`; some also reject `ChannelTitle`, `SystemFunction`, or the time
+query. The Home Assistant integration treats these metadata/state queries as
+optional and uses the recorder host as its identity if serial information is
+unavailable.
 
 The hash is password-equivalent: anything holding it can log in. Treat it as a
 secret, and redact it from diagnostics.
@@ -577,30 +607,15 @@ with several cameras online.
 
 ## 13. Optional payload encryption
 
-The device speaks DVRIP in the clear — the login reply says `DataUseAES: false`,
-and this whole client relies on it. The vendor app can *opt into* encrypting a
-connection's payloads through the login handshake; the device does not require
-it. Reverse-engineered from the app's SDK, for reference:
-
-- Payloads become `base64(AES-128-CBC(payload))` with a zero IV and PKCS
-  padding (`XAES::Encrypt128_Base64` in the SDK). CBC with a fixed zero IV still
-  yields equal ciphertext prefixes for equal plaintext prefixes, which is what
-  the capture showed.
-- The SDK also derives some keys as `SHA1(SHA1(seed))[:16]` and carries a
-  hardcoded cloud-token key (`"JAVA真好喝啊"`), but the device wire channel does
-  not use either: its key is the raw 16-byte `CommunicateKey`.
-- The handshake is a Diffie-Hellman-style exchange: the client's
-  `OPMonitor Claim` carries `DHParameter.RandomStrA` in the clear, the device
-  replies with `RandomStrB`, and the client sends a `CommunicateKey` (random,
-  from `XAES::RandStr`) inside the encrypted login. The data channel then uses
-  that CommunicateKey as its AES key — so it is per-session random, readable
-  only from a decrypted login, not derivable from the password.
-
-None of this is needed to talk to the recorder, and the library does not
-implement it. It is documented only because the app's adjustable server-side
-playback speed travels over that encrypted channel — the one piece of archive
-control not reachable in plaintext. The plaintext fast-scan (`Value=2`) covers
-the common case.
+The negotiated login reply includes `DataUseAES` and may include
+`NotEncryptMsgID`. `DataUseAES` controls encryption of outgoing JSON requests:
+when true, they use `base64(AES-128-CBC(payload))` with the raw 16-byte
+`CommunicateKey`, a zero IV, and PKCS#7 padding. Message IDs in
+`NotEncryptMsgID` remain in plaintext. For incoming replies, the client accepts
+plaintext JSON or decrypts AES payloads after RSA login, including firmware
+that sends encrypted replies while reporting `DataUseAES: false`. Binary media
+payloads are not transformed by the JSON payload codec. Older firmware may
+leave subsequent DVRIP payloads plaintext in both directions.
 
 ## 10. Prior art
 

@@ -18,7 +18,7 @@ from .const import DEFAULT_PORT, OK_CODES, Msg, StreamType
 from .exceptions import CommandFailed, LoginFailed, XmeyeError
 from .frames import FrameDemuxer, MediaFrame, StreamInfo
 from .models import RecordFile, format_time
-from .protocol import ANY_MESSAGE, DvripConnection, login_payload
+from .protocol import ANY_MESSAGE, DvripConnection, authenticate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,10 +34,13 @@ class _MediaSession:
         password: str = "",
         port: int = DEFAULT_PORT,
         timeout: float = 15.0,
+        prefer_rsa: bool = False,
     ) -> None:
         self.host = host
         self._username = username
         self._password = password
+        self._prefer_rsa = prefer_rsa
+        self._auth_failure: str | None = None
         self._conn = DvripConnection(host=host, port=port, timeout=timeout)
         self.demuxer = FrameDemuxer()
         self._started = False
@@ -56,13 +59,17 @@ class _MediaSession:
         return self._conn.dropped_media
 
     async def _login(self) -> dict[str, Any]:
+        if self._auth_failure is not None:
+            raise LoginFailed(self._auth_failure)
         await self._conn.connect()
-        reply = await self._conn.request_json(
-            Msg.LOGIN, login_payload(self._username, self._password)
+        reply = await authenticate(
+            self._conn, self._username, self._password, prefer_rsa=self._prefer_rsa
         )
-        if reply.get("Ret") not in OK_CODES:
+        if reply.get("Ret") not in OK_CODES and reply.get("Ret") != 0:
+            failure = LoginFailed(str(CommandFailed(reply.get("Ret", 0), "Login", reply)))
+            self._auth_failure = str(failure)
             await self._conn.close()
-            raise LoginFailed(str(CommandFailed(reply.get("Ret", 0), "Login", reply)))
+            raise failure
         return reply
 
     async def close(self) -> None:

@@ -14,6 +14,7 @@ from homeassistant.helpers.typing import ConfigType
 from . import debuglog
 from .const import (
     CONF_ENABLE_PANEL,
+    CONF_PREFER_RSA_LOGIN,
     DOMAIN,
     PANEL_ICON,
     PANEL_STATIC_PATH,
@@ -51,7 +52,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> bool:
     """Connect to the recorder and bring up its entities."""
-    client = await async_create_client(hass, dict(entry.data))
+    client = await async_create_client(
+        hass,
+        dict(entry.data),
+        prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
+    )
     coordinator = XmeyeCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
 

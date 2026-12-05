@@ -39,6 +39,7 @@ from .const import (
     CONF_DEFAULT_PLAYER,
     CONF_ENABLE_PANEL,
     CONF_MAX_CONNECTIONS,
+    CONF_PREFER_RSA_LOGIN,
     CONF_RTSP_PORT,
     CONF_SCAN_INTERVAL,
     CONF_SNAPSHOT_STREAM,
@@ -83,17 +84,20 @@ STEP_USER_SCHEMA = vol.Schema(
 )
 
 
-async def _async_probe(data: dict[str, Any]) -> dict[str, Any]:
+async def _async_probe(
+    data: dict[str, Any], *, prefer_rsa: bool = False
+) -> dict[str, Any]:
     """Connect and gather what is needed for the title and unique id."""
     client = XmeyeClient(
         data[CONF_HOST],
         username=data[CONF_USERNAME],
         password=data[CONF_PASSWORD],
         port=int(data[CONF_PORT]),
+        prefer_rsa=prefer_rsa,
     )
     try:
         await client.login()
-        info = await client.device_info()
+        info = await client.device_info(check=False)
         channels = await client.channel_statuses()
     finally:
         await client.close()
@@ -130,7 +134,14 @@ class XmeyeConfigFlow(ConfigFlow, domain=DOMAIN):
                 probe = await _async_probe(data)
             except LoginFailed:
                 errors["base"] = "invalid_auth"
-            except XmeyeError:
+            except XmeyeError as err:
+                _LOGGER.debug(
+                    "Could not reach recorder at %s:%s (%s): %s",
+                    data[CONF_HOST],
+                    data[CONF_PORT],
+                    type(err).__name__,
+                    err,
+                )
                 errors["base"] = "cannot_connect"
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Unexpected error while connecting")
@@ -143,7 +154,10 @@ class XmeyeConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title=probe["model"] or data[CONF_HOST],
                     data=data,
-                    options={CONF_CHANNELS: probe["channels"]},
+                    options={
+                        CONF_CHANNELS: probe["channels"],
+                        CONF_PREFER_RSA_LOGIN: False,
+                    },
                 )
 
         return self.async_show_form(
@@ -173,10 +187,20 @@ class XmeyeConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             data = {**entry.data, CONF_PASSWORD: user_input[CONF_PASSWORD]}
             try:
-                await _async_probe(data)
+                await _async_probe(
+                    data,
+                    prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
+                )
             except LoginFailed:
                 errors["base"] = "invalid_auth"
-            except XmeyeError:
+            except XmeyeError as err:
+                _LOGGER.debug(
+                    "Could not reach recorder at %s:%s (%s): %s",
+                    data[CONF_HOST],
+                    data[CONF_PORT],
+                    type(err).__name__,
+                    err,
+                )
                 errors["base"] = "cannot_connect"
             else:
                 return self.async_update_reload_and_abort(entry, data=data)
@@ -229,6 +253,7 @@ class XmeyeOptionsFlow(OptionsFlow):
                     CONF_USE_RTSP: user_input[CONF_USE_RTSP],
                     CONF_ENABLE_PANEL: user_input[CONF_ENABLE_PANEL],
                     CONF_MAX_CONNECTIONS: wanted,
+                    CONF_PREFER_RSA_LOGIN: user_input[CONF_PREFER_RSA_LOGIN],
                 }
             )
 
@@ -310,6 +335,10 @@ class XmeyeOptionsFlow(OptionsFlow):
                 ): BooleanSelector(),
                 vol.Required(
                     CONF_ENABLE_PANEL, default=options.get(CONF_ENABLE_PANEL, True)
+                ): BooleanSelector(),
+                vol.Required(
+                    CONF_PREFER_RSA_LOGIN,
+                    default=options.get(CONF_PREFER_RSA_LOGIN, False),
                 ): BooleanSelector(),
             }
         )

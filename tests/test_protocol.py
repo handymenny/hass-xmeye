@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import struct
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import padding as rsa_padding
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from xmeye import protocol
 from xmeye.const import HEADER_SIZE, MAGIC, Msg
-from xmeye.exceptions import DeviceSilent, NotConnected
+from xmeye.exceptions import DeviceSilent, LoginFailed, NotConnected, UnsupportedFeature
 from xmeye.protocol import (
     DROP_REPORT_INTERVAL,
     DvripConnection,
@@ -84,6 +88,18 @@ def test_encode_json_payload_keeps_unicode() -> None:
     assert "Küche 日本".encode() in raw
 
 
+def test_aes_decrypt_accepts_non_pkcs7_padding() -> None:
+    key = b"0123456789abcdef"
+    payload = b'{"Ret":100}\x00'
+    padded = payload + b"\x00" * (-len(payload) % 16)
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(b"\x00" * 16)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+
+    assert protocol._aes_decrypt_base64(base64.b64encode(ciphertext), key) == payload.rstrip(
+        b"\x00"
+    )
+
+
 def test_packet_json_strips_terminator() -> None:
     packet = Packet(session=1, sequence=0, msgid=1001, payload=b'{"Ret":100}\x0a\x00')
     assert packet.json() == {"Ret": 100}
@@ -115,6 +131,7 @@ class FakeDevice:
     def __init__(self) -> None:
         self.server: asyncio.AbstractServer | None = None
         self.port = 0
+        self.reply_session = 0x51
         self.received: list[Packet] = []
         #: msgid -> how many first requests to ignore (imitating a silent firmware)
         self.silent_for: dict[int, int] = {}
@@ -122,6 +139,23 @@ class FakeDevice:
         self.delay_for: dict[int, float] = {}
         #: payloads to send as media after the next reply
         self.media_payloads: list[bytes] = []
+        self.legacy_login_ret: int | None = None
+        self.rsa_private_key: rsa.RSAPrivateKey | None = None
+        self.rsa_login_ret = 100
+        self.claim_ret = 100
+        self.claim_plaintext = False
+        self.rsa_data_use_aes = False
+        self.rsa_accept_aes_requests = False
+        self.rsa_claim_data_encryption_type: dict[str, bool] = {}
+        self.rsa_claim_not_encrypt_msg_ids: list[int] = []
+        self.rsa_not_encrypt_msg_ids: list[int] = []
+        self.rsa_plaintext_msg_ids: list[int] = []
+        self.rsa_encrypted_msg_ids: list[int] = []
+        self.rsa_login_values: list[dict[str, str]] = []
+        self.unsupported_sysinfo: set[str] = set()
+        self.unsupported_commands: dict[tuple[int, str], int] = {}
+        self.received_headers: list[tuple[int, int, int, int, int, int]] = []
+        self._writers: set[asyncio.StreamWriter] = set()
 
     async def start(self) -> None:
         self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
@@ -131,14 +165,25 @@ class FakeDevice:
         if self.server is not None:
             self.server.close()
             await self.server.wait_closed()
+        writers = tuple(self._writers)
+        for writer in writers:
+            writer.close()
+        for writer in writers:
+            await writer.wait_closed()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writers.add(writer)
         try:
             while True:
                 header = await reader.readexactly(HEADER_SIZE)
-                _, _, session, sequence, _, _, msgid, length = _HEADER.unpack(header)
+                _, channel, session, sequence, total, current, msgid, length = _HEADER.unpack(
+                    header
+                )
                 payload = await reader.readexactly(length) if length else b""
                 self.received.append(Packet(session, sequence, msgid, payload))
+                self.received_headers.append(
+                    (channel, total, current, session, msgid, sequence)
+                )
 
                 if self.silent_for.get(msgid, 0) > 0:
                     self.silent_for[msgid] -= 1
@@ -147,24 +192,123 @@ class FakeDevice:
                     await asyncio.sleep(delay)
 
                 body: dict = {"Ret": 100, "SessionID": "0x00000051"}
+                response_payload: bytes | None = None
                 if msgid == Msg.LOGIN:
-                    body |= {"AliveInterval": 21, "ChannelNum": 32, "DataUseAES": False}
+                    request = json.loads(payload.rstrip(b"\x00\n"))
+                    if (
+                        request.get("LoginType") == "DVRIP-Web"
+                        and "CommunicateKey" not in request
+                    ):
+                        body["Ret"] = self.legacy_login_ret or 100
+                    elif (
+                        request.get("LoginType") == "DVRIP-Web"
+                        and "CommunicateKey" in request
+                    ):
+                        assert self.rsa_private_key is not None
+                        self.rsa_login_values.append(
+                            {
+                                field: self.rsa_private_key.decrypt(
+                                    bytes.fromhex(request[field]), rsa_padding.PKCS1v15()
+                                ).decode()
+                                for field in ("UserName", "PassWord", "CommunicateKey")
+                            }
+                        )
+                        body |= {
+                            "Ret": self.rsa_login_ret,
+                            "AliveInterval": 21,
+                            "ChannelNum": 4,
+                            "DataUseAES": self.rsa_data_use_aes,
+                            "NotEncryptMsgID": self.rsa_not_encrypt_msg_ids,
+                            "SessionID": "0x00000018",
+                        }
+                    else:
+                        body |= {
+                            "AliveInterval": 21,
+                            "ChannelNum": 32,
+                            "DataUseAES": False,
+                        }
+                elif msgid == Msg.MONITOR_CLAIM:
+                    public_numbers = (
+                        self.rsa_private_key.public_key().public_numbers()
+                        if self.rsa_private_key is not None
+                        else None
+                    )
+                    body = {
+                        "Ret": self.claim_ret,
+                        "PublicKey": (
+                            f"{public_numbers.n:X},{public_numbers.e:X}"
+                            if public_numbers is not None and self.claim_ret == 100
+                            else ""
+                        ),
+                        "LoginEncryptionType": {"MD5": True, "NONE": True, "RSA": True},
+                        "DataEncryptionType": self.rsa_claim_data_encryption_type,
+                        "NotEncryptMsgID": self.rsa_claim_not_encrypt_msg_ids,
+                    }
+                    claim_payload = encode_json_payload(body)
+                    response_payload = (
+                        claim_payload
+                        if self.claim_plaintext
+                        else protocol._aes_encrypt_base64(
+                            claim_payload, b"dashoiahfarqdasr"
+                        )
+                    )
                 else:
-                    request = json.loads(payload[:-2]) if length else {}
+                    not_encrypt_msg_ids = set(self.rsa_claim_not_encrypt_msg_ids) | set(
+                        self.rsa_not_encrypt_msg_ids
+                    )
+                    if (
+                        (self.rsa_data_use_aes or self.rsa_accept_aes_requests)
+                        and self.rsa_private_key is not None
+                        and msgid not in not_encrypt_msg_ids
+                    ):
+                        payload = protocol._aes_decrypt_base64(
+                            payload, self.rsa_login_values[0]["CommunicateKey"].encode()
+                        )
+                    request = json.loads(payload.rstrip(b"\x00\n")) if length else {}
                     name = request.get("Name", "")
-                    body["Name"] = name
-                    if name:
-                        body[name] = {"echo": name}
+                    if msgid == Msg.SYSINFO and name in self.unsupported_sysinfo:
+                        body["Ret"] = 102
+                    elif (msgid, name) in self.unsupported_commands:
+                        body["Ret"] = self.unsupported_commands[(msgid, name)]
+                    else:
+                        body["Name"] = name
+                        if name:
+                            body[name] = {"echo": name}
+                    if (
+                        self.rsa_private_key is not None
+                        and msgid + 1 not in not_encrypt_msg_ids
+                        and msgid + 1 not in self.rsa_plaintext_msg_ids
+                        and (
+                            self.rsa_data_use_aes
+                            or msgid + 1 in self.rsa_encrypted_msg_ids
+                        )
+                    ):
+                        response_payload = protocol._aes_encrypt_base64(
+                            encode_json_payload(body),
+                            self.rsa_login_values[0]["CommunicateKey"].encode(),
+                        )
                 # real firmware numbers its packets with its own counter; here
                 # the two match because each request gets exactly one reply
                 writer.write(
-                    build_packet(0x51, sequence, msgid + 1, encode_json_payload(body))
+                    build_packet(
+                        self.reply_session,
+                        sequence,
+                        msgid + 1,
+                        response_payload or encode_json_payload(body),
+                    )
                 )
                 for chunk in self.media_payloads:
                     writer.write(build_packet(0x51, 0, Msg.MONITOR_DATA, chunk))
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
+        finally:
+            self._writers.discard(writer)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
 
 @pytest.fixture
@@ -187,6 +331,289 @@ async def test_request_returns_matching_response(conn: DvripConnection) -> None:
     reply = await conn.request_json(Msg.LOGIN, login_payload("admin", ""))
     assert reply["Ret"] == 100
     assert conn.session == 0x51
+
+
+async def test_legacy_login_adopts_session_id_from_json(device: FakeDevice) -> None:
+    device.reply_session = 0
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        await client.login()
+        assert client._conn.session == 0x51  # noqa: SLF001
+
+        await client.get_sysinfo("SystemInfo")
+
+        request = device.received[-1]
+        assert request.session == 0x51
+        assert json.loads(request.payload[:-2])["SessionID"] == "0x00000051"
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("login_ret", [0, 100])
+async def test_ret_124_uses_rsa_login_fallback(device: FakeDevice, login_ret: int) -> None:
+    device.legacy_login_ret = 124
+    device.rsa_login_ret = login_ret
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient(
+        "127.0.0.1",
+        port=device.port,
+        username="nvr-user",
+        password="nvr-pass",
+        keepalive=False,
+    )
+    try:
+        reply = await client.login()
+
+        assert reply["Ret"] == login_ret
+        assert client.session_id == "0x00000018"
+        assert [packet.msgid for packet in device.received] == [
+            Msg.LOGIN,
+            Msg.MONITOR_CLAIM,
+            Msg.LOGIN,
+        ]
+        assert device.received_headers[1] == (
+            1,
+            0x63,
+            0,
+            0x0001869F,
+            Msg.MONITOR_CLAIM,
+            1,
+        )
+        claim = json.loads(device.received[1].payload[:-2])
+        assert claim["SessionID"] == "0x000001869f"
+        assert device.rsa_login_values[0]["UserName"] == "nvr-user"
+        assert device.rsa_login_values[0]["PassWord"] == sofia_hash("nvr-pass")
+        communicate_key = device.rsa_login_values[0]["CommunicateKey"]
+        assert len(communicate_key) == 16
+        assert communicate_key.isalnum()
+        assert client._conn.communicate_key == communicate_key  # noqa: SLF001
+        assert device.received[2].payload.startswith(b"{")
+        rsa_login = json.loads(device.received[2].payload.rstrip(b"\x00\n"))
+        assert rsa_login["LoginType"] == "DVRIP-Web"
+    finally:
+        await client.close()
+
+
+async def test_prefer_rsa_skips_legacy_login(device: FakeDevice) -> None:
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient(
+        "127.0.0.1",
+        port=device.port,
+        username="nvr-user",
+        password="nvr-pass",
+        keepalive=False,
+        prefer_rsa=True,
+    )
+    try:
+        reply = await client.login()
+
+        assert reply["Ret"] == 100
+        assert [packet.msgid for packet in device.received] == [
+            Msg.MONITOR_CLAIM,
+            Msg.LOGIN,
+        ]
+        rsa_login = json.loads(device.received[1].payload.rstrip(b"\x00\n"))
+        assert rsa_login["LoginType"] == "DVRIP-Web"
+        assert device.rsa_login_values[0]["UserName"] == "nvr-user"
+    finally:
+        await client.close()
+
+
+async def test_rsa_claim_accepts_plaintext_response(device: FakeDevice) -> None:
+    device.legacy_login_ret = 124
+    device.claim_plaintext = True
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        reply = await client.login()
+
+        assert reply["Ret"] == 100
+        assert len(device.rsa_login_values) == 1
+    finally:
+        await client.close()
+
+
+async def test_media_session_uses_rsa_login_fallback(device: FakeDevice) -> None:
+    device.legacy_login_ret = 124
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    from xmeye.stream import LiveStream
+
+    stream = LiveStream("127.0.0.1", port=device.port, password="nvr-pass")
+    try:
+        reply = await stream._login()
+
+        assert reply["Ret"] == 100
+        assert stream.session_id == "0x00000018"
+        assert [packet.msgid for packet in device.received] == [
+            Msg.LOGIN,
+            Msg.MONITOR_CLAIM,
+            Msg.LOGIN,
+        ]
+    finally:
+        await stream.close()
+
+
+async def test_only_ret_124_triggers_rsa_fallback(device: FakeDevice) -> None:
+    device.legacy_login_ret = 203
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    with pytest.raises(LoginFailed, match="Ret=203"):
+        await client.login()
+    with pytest.raises(LoginFailed, match="Ret=203"):
+        await client.login()
+    assert [packet.msgid for packet in device.received] == [Msg.LOGIN]
+    await client.close()
+
+
+async def test_rsa_claim_failure_stops_before_rsa_login(device: FakeDevice) -> None:
+    device.legacy_login_ret = 124
+    device.claim_ret = 103
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    with pytest.raises(LoginFailed, match="Ret=103"):
+        await client.login()
+    assert [packet.msgid for packet in device.received] == [
+        Msg.LOGIN,
+        Msg.MONITOR_CLAIM,
+    ]
+    await client.close()
+
+
+async def test_rsa_login_honors_not_encrypt_msg_ids(device: FakeDevice) -> None:
+    device.legacy_login_ret = 124
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    device.rsa_data_use_aes = True
+    device.rsa_not_encrypt_msg_ids = [Msg.CONFIG_GET]
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        await client.login()
+        plain_reply = await client._conn.request_json(  # noqa: SLF001
+            Msg.CONFIG_GET, {"Name": "PlainRequest"}
+        )
+        encrypted_reply = await client._conn.request_json(  # noqa: SLF001
+            Msg.CONFIG_SET, {"Name": "EncryptedRequest"}
+        )
+
+        assert plain_reply["Name"] == "PlainRequest"
+        assert encrypted_reply["Name"] == "EncryptedRequest"
+        assert device.received[-2].payload.startswith(b"{")
+        assert not device.received[-1].payload.startswith(b"{")
+        assert device.received_headers[-2][0] == 1
+        assert device.received_headers[-1][0] == 1
+    finally:
+        await client.close()
+
+
+async def test_claim_aes_capability_enables_channel_and_compact_encryption(
+    device: FakeDevice,
+) -> None:
+    device.legacy_login_ret = 124
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    device.rsa_claim_data_encryption_type = {"AES": True}
+    device.rsa_claim_not_encrypt_msg_ids = [Msg.CONFIG_GET]
+    device.rsa_accept_aes_requests = True
+    device.rsa_encrypted_msg_ids = [Msg.SYSINFO_RSP]
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        login = await client.login()
+        reply = await client._conn.request_json(  # noqa: SLF001
+            Msg.SYSINFO, {"Name": "SystemInfo"}
+        )
+
+        assert login["DataUseAES"] is False
+        assert client._conn.data_use_aes  # noqa: SLF001
+        assert client._conn.not_encrypt_msg_ids == frozenset({Msg.CONFIG_GET})  # noqa: SLF001
+        assert reply["Name"] == "SystemInfo"
+        assert device.received_headers[-1][0] == 1
+        encrypted_payload = device.received[-1].payload
+        decoded_payload = protocol._aes_decrypt_base64(
+            encrypted_payload,
+            device.rsa_login_values[0]["CommunicateKey"].encode(),
+        )
+        assert decoded_payload == b'{"Name":"SystemInfo"}'
+    finally:
+        await client.close()
+
+
+async def test_rsa_login_accepts_plaintext_json_reply_when_aes_enabled(
+    device: FakeDevice,
+) -> None:
+    device.legacy_login_ret = 124
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    device.rsa_data_use_aes = True
+    device.rsa_plaintext_msg_ids = [Msg.CONFIG_GET + 1]
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        await client.login()
+        reply = await client._conn.request_json(  # noqa: SLF001
+            Msg.CONFIG_GET, {"Name": "PlainReply"}
+        )
+
+        assert reply["Name"] == "PlainReply"
+    finally:
+        await client.close()
+
+
+async def test_rsa_login_decrypts_reply_when_aes_flag_is_false(
+    device: FakeDevice,
+) -> None:
+    device.legacy_login_ret = 124
+    device.rsa_private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    device.rsa_encrypted_msg_ids = [Msg.SYSINFO_RSP]
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        await client.login()
+        reply = await client._conn.request_json(  # noqa: SLF001
+            Msg.SYSINFO, {"Name": "SystemInfo"}
+        )
+
+        assert reply["Name"] == "SystemInfo"
+    finally:
+        await client.close()
+
+
+async def test_sysinfo_unsupported_can_be_opted_out_of(device: FakeDevice) -> None:
+    device.unsupported_sysinfo = {"SystemInfo", "WorkState", "StorageInfo"}
+    device.unsupported_commands = {
+        (Msg.CONFIG_CHANNELTITLE_GET, "ChannelTitle"): 607,
+        (Msg.SYSTEM_FUNCTION, "SystemFunction"): 607,
+        (Msg.TIME_QUERY, "OPTimeQuery"): 607,
+    }
+    from xmeye import XmeyeClient
+
+    client = XmeyeClient("127.0.0.1", port=device.port, keepalive=False)
+    try:
+        await client.login()
+
+        with pytest.raises(UnsupportedFeature, match="Protocol version not supported"):
+            await client.device_info()
+
+        assert (await client.device_info(check=False)).hardware == ""
+        assert (await client.work_state(check=False)).channels == []
+        assert await client.storage(check=False) == []
+        assert await client.channel_titles(check=False) == []
+        assert await client.capabilities(check=False) == {}
+        assert await client.get_time(check=False) is None
+    finally:
+        await client.close()
 
 
 async def test_session_is_adopted_from_response(conn: DvripConnection) -> None:

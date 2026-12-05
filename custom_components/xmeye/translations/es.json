@@ -43,13 +43,15 @@
           "scan_interval": "Intervalo de actualización",
           "max_connections": "Conexiones máximas del dispositivo (TCPMaxConn)",
           "use_rtsp": "Usar RTSP para el vídeo en directo",
-          "enable_panel": "Mostrar el panel XMeye en la barra lateral"
+          "enable_panel": "Mostrar el panel XMeye en la barra lateral",
+          "prefer_rsa_login": "Preferir inicio de sesión RSA-Web"
         },
         "data_description": {
           "stream": "El flujo secundario es mucho más ligero de transcodificar; el principal es 4K.",
           "default_player": "Con qué reproductor abre el panel. El nativo (WebCodecs) tiene la latencia más baja.",
           "max_connections": "Se escribe en el grabador. Limita cuántos flujos van a la vez; subirlo por encima de 10 no lo respeta todo el firmware.",
-          "use_rtsp": "Desactívalo solo si RTSP está deshabilitado en el grabador."
+          "use_rtsp": "Desactívalo solo si RTSP está deshabilitado en el grabador.",
+          "prefer_rsa_login": "Omite el inicio de sesión clásico y usa RSA-Web directamente. Actívalo solo si la grabadora admite la solicitud RSA."
         }
       }
     }

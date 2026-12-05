@@ -4,7 +4,7 @@ Packet layout (little-endian, 20-byte header)::
 
     offset  size  field
     0       1     0xFF
-    1       1     version (0)
+    1       1     channel (0 for ordinary packets)
     2       2     reserved
     4       4     SessionID
     8       4     sequence number
@@ -18,14 +18,22 @@ Packet layout (little-endian, 20-byte header)::
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import logging
+import secrets
 import struct
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from cryptography.hazmat.primitives import padding as symmetric_padding
+from cryptography.hazmat.primitives.asymmetric import padding as asymmetric_padding
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .const import (
     DEFAULT_PORT,
@@ -42,6 +50,10 @@ from .exceptions import ConnectionFailed, DeviceSilent, NotConnected, ProtocolEr
 _LOGGER = logging.getLogger(__name__)
 
 _HEADER = struct.Struct("<BB2xIIBBHI")
+_PRELOGIN_AES_KEY = b"dashoiahfarqdasr"
+_RSA_CLAIM_SESSION = 0x0001869F
+_RSA_CLAIM_SESSION_TEXT = "0x000001869f"
+_RSA_CLAIM_TOTAL_PKT = 0x63
 
 #: Largest payload we are willing to accept, as a guard against garbage.
 MAX_PAYLOAD = 64 * 1024 * 1024
@@ -106,15 +118,32 @@ class Packet:
             ) from err
 
 
-def build_packet(session: int, sequence: int, msgid: int, payload: bytes) -> bytes:
+def build_packet(
+    session: int,
+    sequence: int,
+    msgid: int,
+    payload: bytes,
+    *,
+    channel: int = 0,
+    total_pkt: int = 0,
+    current_pkt: int = 0,
+) -> bytes:
     """Build a complete packet for sending."""
-    return _HEADER.pack(MAGIC, 0, session, sequence, 0, 0, msgid, len(payload)) + payload
+    return (
+        _HEADER.pack(
+            MAGIC, channel, session, sequence, total_pkt, current_pkt, msgid, len(payload)
+        )
+        + payload
+    )
 
 
 def encode_json_payload(data: Any) -> bytes:
     """Serialise a JSON payload the way the device expects it."""
-    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    return text.encode("utf-8") + PAYLOAD_TERMINATOR
+    return _encode_json_body(data) + PAYLOAD_TERMINATOR
+
+
+def _encode_json_body(data: Any) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 @dataclass
@@ -166,6 +195,9 @@ class DvripConnection:
     #: Whether media was ever collected on this connection, which is what tells
     #: "the stream has ended" from "you never started one".
     _media_seen: bool = field(default=False, repr=False)
+    communicate_key: str | None = field(default=None, repr=False)
+    data_use_aes: bool = field(default=False, repr=False)
+    not_encrypt_msg_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
 
     @property
     def connected(self) -> bool:
@@ -194,6 +226,9 @@ class DvripConnection:
             raise ConnectionFailed(f"Could not connect to {self.host}:{self.port}: {err}") from err
         self._sequence = 0
         self._desynced = False
+        self.communicate_key = None
+        self.data_use_aes = False
+        self.not_encrypt_msg_ids = frozenset()
         self._reader_task = asyncio.create_task(
             self._read_loop(), name=f"xmeye-reader-{self.host}"
         )
@@ -218,6 +253,9 @@ class DvripConnection:
         self._reader = self._writer = None
         self._fail_pending(NotConnected("Connection closed"))
         self._end_media()
+        self.communicate_key = None
+        self.data_use_aes = False
+        self.not_encrypt_msg_ids = frozenset()
 
     # ------------------------------------------------------------------
     # Reading
@@ -249,6 +287,45 @@ class DvripConnection:
                 packet = await self._read_packet()
                 if packet.session:
                     self.session = packet.session
+                if packet.msgid not in MEDIA_MESSAGES:
+                    _LOGGER.debug(
+                        "Received DVRIP packet from %s: msgid=%d, sequence=%d, "
+                        "session=0x%08X, payload_len=%d",
+                        self.host,
+                        packet.msgid,
+                        packet.sequence,
+                        packet.session,
+                        len(packet.payload),
+                    )
+                if (
+                    self.communicate_key is not None
+                    and packet.msgid not in self.not_encrypt_msg_ids
+                    and packet.msgid not in MEDIA_MESSAGES
+                ):
+                    is_plain_json = packet.payload.lstrip(b"\x00\r\n\t ").startswith(b"{")
+                    if not self.data_use_aes and not is_plain_json:
+                        _LOGGER.debug(
+                            "Attempting AES decryption despite DataUseAES=False "
+                            "(host=%s, msgid=%d, session=0x%08X, payload_len=%d)",
+                            self.host,
+                            packet.msgid,
+                            packet.session,
+                            len(packet.payload),
+                        )
+                    try:
+                        packet.payload = _decrypt_aes_or_plain_json(
+                            packet.payload, self.communicate_key.encode("ascii")
+                        )
+                    except ProtocolError:
+                        _LOGGER.debug(
+                            "Could not decrypt DVRIP packet from %s "
+                            "(msgid=%d, session=0x%08X, payload_len=%d)",
+                            self.host,
+                            packet.msgid,
+                            packet.session,
+                            len(packet.payload),
+                        )
+                        raise
                 self._dispatch(packet)
         except asyncio.CancelledError:
             raise
@@ -337,14 +414,63 @@ class DvripConnection:
     # Requests
     # ------------------------------------------------------------------
 
-    async def send(self, msgid: int, payload: Any = b"") -> int:
+    async def send(
+        self,
+        msgid: int,
+        payload: Any = b"",
+        *,
+        session: int | None = None,
+        channel: int = 0,
+        total_pkt: int = 0,
+        current_pkt: int = 0,
+    ) -> int:
         """Send a packet without waiting for a reply. Returns the sequence number used."""
         if not self.connected:
             raise NotConnected("Not connected")
         assert self._writer is not None
-        raw = payload if isinstance(payload, (bytes, bytearray)) else encode_json_payload(payload)
+        is_json = not isinstance(payload, bytes | bytearray)
+        raw = payload if not is_json else encode_json_payload(payload)
+        communicate_key = self.communicate_key
+        encrypted = False
+        if (
+            is_json
+            and self.data_use_aes
+            and communicate_key is not None
+            and msgid not in self.not_encrypt_msg_ids
+        ):
+            raw = (
+                _aes_encrypt_base64(
+                    _encode_json_body(payload), communicate_key.encode("ascii")
+                )
+                + b"\x00"
+            )
+            encrypted = True
+        packet_channel = 1 if self.data_use_aes and communicate_key is not None else channel
         sequence = self._sequence
-        self._writer.write(build_packet(self.session, sequence, msgid, bytes(raw)))
+        packet_session = self.session if session is None else session
+        if msgid not in MEDIA_MESSAGES:
+            _LOGGER.debug(
+                "Sending DVRIP packet to %s: msgid=%d, sequence=%d, "
+                "session=0x%08X, channel=%d, payload_len=%d, encrypted=%s",
+                self.host,
+                msgid,
+                sequence,
+                packet_session,
+                packet_channel,
+                len(raw),
+                encrypted,
+            )
+        self._writer.write(
+            build_packet(
+                packet_session,
+                sequence,
+                msgid,
+                bytes(raw),
+                channel=packet_channel,
+                total_pkt=total_pkt,
+                current_pkt=current_pkt,
+            )
+        )
         self._sequence += 1
         await self._writer.drain()
         return sequence
@@ -356,6 +482,10 @@ class DvripConnection:
         *,
         expect: int | None = None,
         timeout: float | None = None,
+        session: int | None = None,
+        channel: int = 0,
+        total_pkt: int = 0,
+        current_pkt: int = 0,
     ) -> Packet:
         """Send a request and wait for its reply.
 
@@ -375,7 +505,14 @@ class DvripConnection:
                 sequence=self._sequence, expected=expected or None, future=future
             )
             try:
-                await self.send(msgid, payload)
+                await self.send(
+                    msgid,
+                    payload,
+                    session=session,
+                    channel=channel,
+                    total_pkt=total_pkt,
+                    current_pkt=current_pkt,
+                )
                 return await asyncio.wait_for(future, timeout or self.timeout)
             except TimeoutError as err:
                 # The protocol has no correlation id, so after a timeout there is
@@ -397,9 +534,22 @@ class DvripConnection:
         *,
         expect: int | None = None,
         timeout: float | None = None,
+        session: int | None = None,
+        channel: int = 0,
+        total_pkt: int = 0,
+        current_pkt: int = 0,
     ) -> dict[str, Any]:
         """Same as :meth:`request`, but parses the JSON reply."""
-        packet = await self.request(msgid, payload, expect=expect, timeout=timeout)
+        packet = await self.request(
+            msgid,
+            payload,
+            expect=expect,
+            timeout=timeout,
+            session=session,
+            channel=channel,
+            total_pkt=total_pkt,
+            current_pkt=current_pkt,
+        )
         data = packet.json()
         if not isinstance(data, dict):
             raise ProtocolError(f"Expected a JSON object, got {type(data).__name__}")
@@ -504,10 +654,200 @@ def login_payload(username: str, password: str, *, hashed: bool = False) -> dict
     }
 
 
+def _aes_encrypt_base64(payload: bytes, key: bytes) -> bytes:
+    padder = symmetric_padding.PKCS7(algorithms.AES.block_size).padder()
+    padded = padder.update(payload) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(b"\x00" * 16)).encryptor()
+    encrypted = encryptor.update(padded) + encryptor.finalize()
+    return base64.b64encode(encrypted)
+
+
+def _aes_decrypt_base64(payload: bytes, key: bytes) -> bytes:
+    encoded = payload.strip(b"\x00\r\n\t ")
+    try:
+        ciphertext = base64.b64decode(encoded, validate=True)
+        if not ciphertext or len(ciphertext) % 16:
+            raise ValueError("invalid AES ciphertext length")
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(b"\x00" * 16)).decryptor()
+        padded = decryptor.update(ciphertext) + decryptor.finalize()
+        unpadder = symmetric_padding.PKCS7(algorithms.AES.block_size).unpadder()
+        try:
+            plaintext = unpadder.update(padded) + unpadder.finalize()
+        except ValueError:
+            return padded.rstrip(b"\x00\r\n ")
+        return plaintext
+    except (binascii.Error, ValueError) as err:
+        raise ProtocolError("Invalid AES-encrypted DVRIP payload") from err
+
+
+def _decrypt_aes_or_plain_json(payload: bytes, key: bytes) -> bytes:
+    """Decrypt AES payloads, preserving firmware replies sent as plain JSON."""
+    if payload.lstrip(b"\x00\r\n\t ").startswith(b"{"):
+        return payload
+    return _aes_decrypt_base64(payload, key)
+
+
+def _decode_claim(packet: Packet) -> dict[str, Any]:
+    try:
+        plaintext = _decrypt_aes_or_plain_json(packet.payload, _PRELOGIN_AES_KEY)
+    except ProtocolError:
+        _LOGGER.debug(
+            "Could not decrypt RSA login claim response "
+            "(msgid=%d, payload_len=%d)",
+            packet.msgid,
+            len(packet.payload),
+        )
+        raise
+    try:
+        data = json.loads(plaintext.decode("utf-8").rstrip("\x00\n"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ProtocolError("Invalid JSON in RSA login claim response") from err
+    if not isinstance(data, dict):
+        raise ProtocolError("Expected a JSON object in RSA login claim response")
+    return data
+
+
+def _parse_rsa_public_key(value: str) -> rsa.RSAPublicKey:
+    try:
+        modulus_hex, exponent_hex = value.strip().split(",")
+        modulus = int(modulus_hex.removeprefix("0x"), 16)
+        exponent = int(exponent_hex.removeprefix("0x"), 16)
+        return rsa.RSAPublicNumbers(exponent, modulus).public_key()
+    except (AttributeError, ValueError, TypeError) as err:
+        raise ProtocolError("Invalid RSA public key in login claim") from err
+
+
+def _rsa_encrypt_hex(public_key: rsa.RSAPublicKey, value: str) -> str:
+    return public_key.encrypt(
+        value.encode("utf-8"), asymmetric_padding.PKCS1v15()
+    ).hex().upper()
+
+
+def _decode_session_id(value: Any) -> int | None:
+    if isinstance(value, str):
+        try:
+            return int(value, 16)
+        except ValueError as err:
+            raise ProtocolError("Invalid SessionID in login response") from err
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    raise ProtocolError("Invalid SessionID in login response")
+
+
+def _parse_not_encrypt_msg_ids(value: Any) -> frozenset[int]:
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list):
+        raise ProtocolError("Invalid NotEncryptMsgID in login response")
+    try:
+        msg_ids = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, str | int):
+                raise ValueError("message id must be a string or integer")
+            msg_ids.append(
+                int(item, 16 if item.lower().startswith("0x") else 10)
+                if isinstance(item, str)
+                else item
+            )
+        return frozenset(msg_ids)
+    except (AttributeError, TypeError, ValueError) as err:
+        raise ProtocolError("Invalid NotEncryptMsgID in login response") from err
+
+
+async def authenticate(
+    connection: DvripConnection,
+    username: str,
+    password: str,
+    *,
+    prefer_rsa: bool = False,
+) -> dict[str, Any]:
+    """Log in, optionally skipping directly to RSA-Web authentication."""
+    if not prefer_rsa:
+        reply = await connection.request_json(Msg.LOGIN, login_payload(username, password))
+        if reply.get("Ret") != 124:
+            if reply.get("Ret") in (0, 100):
+                _adopt_session_id(connection, reply)
+            return reply
+
+    claim_payload = {
+        "Name": "OPMonitor",
+        "OPMonitor": {
+            "Action": "Claim",
+            "Parameter": {
+                "Channel": 0,
+                "CombinMode": "CONNECT_ALL",
+                "StreamType": "Main",
+                "TransMode": "TCP",
+            },
+        },
+        "SessionID": _RSA_CLAIM_SESSION_TEXT,
+    }
+    claim_packet = await connection.request(
+        Msg.MONITOR_CLAIM,
+        claim_payload,
+        expect=Msg.MONITOR_CLAIM_RSP,
+        session=_RSA_CLAIM_SESSION,
+        channel=1,
+        total_pkt=_RSA_CLAIM_TOTAL_PKT,
+    )
+    claim = _decode_claim(claim_packet)
+    if claim.get("Ret") not in (0, 100):
+        return claim
+    if not isinstance(claim.get("PublicKey"), str) or not claim["PublicKey"]:
+        raise ProtocolError("RSA login claim did not include a public key")
+
+    public_key = _parse_rsa_public_key(claim["PublicKey"])
+    communicate_key = "".join(
+        secrets.choice(SOFIA_HASH_ALPHABET) for _ in range(16)
+    )
+    rsa_login = {
+        "EncryptType": "MD5",
+        "LoginType": "DVRIP-Web",
+        "UserName": _rsa_encrypt_hex(public_key, username),
+        "PassWord": _rsa_encrypt_hex(public_key, sofia_hash(password)),
+        "CommunicateKey": _rsa_encrypt_hex(public_key, communicate_key),
+        "UserAgent": "",
+    }
+    reply = await connection.request_json(Msg.LOGIN, rsa_login, session=0)
+    if reply.get("Ret") not in (0, 100):
+        return reply
+
+    connection.communicate_key = communicate_key
+    encryption_types = claim.get("DataEncryptionType")
+    claim_supports_aes = isinstance(encryption_types, dict) and any(
+        encryption_types.get(name) is True for name in ("AES", "AESV2")
+    )
+    connection.data_use_aes = reply.get("DataUseAES") is True or claim_supports_aes
+    connection.not_encrypt_msg_ids = (
+        _parse_not_encrypt_msg_ids(claim.get("NotEncryptMsgID"))
+        | _parse_not_encrypt_msg_ids(reply.get("NotEncryptMsgID"))
+    )
+    _LOGGER.debug(
+        "RSA login to %s negotiated DataUseAES=%s, claim AES=%s, "
+        "effective AES=%s, NotEncryptMsgID=%s",
+        connection.host,
+        reply.get("DataUseAES"),
+        claim_supports_aes,
+        connection.data_use_aes,
+        sorted(connection.not_encrypt_msg_ids),
+    )
+    _adopt_session_id(connection, reply)
+    return reply
+
+
+def _adopt_session_id(connection: DvripConnection, reply: dict[str, Any]) -> None:
+    session_id = _decode_session_id(reply.get("SessionID"))
+    if session_id is not None:
+        connection.session = session_id
+
+
 __all__ = [
     "DvripConnection",
     "Msg",
     "Packet",
+    "authenticate",
     "build_packet",
     "encode_json_payload",
     "login_payload",

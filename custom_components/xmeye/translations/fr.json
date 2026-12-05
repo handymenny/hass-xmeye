@@ -43,13 +43,15 @@
           "scan_interval": "Intervalle de mise à jour",
           "max_connections": "Connexions maximales de l'appareil (TCPMaxConn)",
           "use_rtsp": "Utiliser RTSP pour la vidéo en direct",
-          "enable_panel": "Afficher le panneau XMeye dans la barre latérale"
+          "enable_panel": "Afficher le panneau XMeye dans la barre latérale",
+          "prefer_rsa_login": "Privilégier la connexion RSA-Web"
         },
         "data_description": {
           "stream": "Le flux secondaire est bien plus léger à transcoder ; le flux principal est en 4K.",
           "default_player": "Le lecteur avec lequel le panneau s'ouvre. Le natif (WebCodecs) a la latence la plus faible.",
           "max_connections": "Écrit dans l'enregistreur. Limite le nombre de flux simultanés ; au-delà de 10, tous les firmwares ne le respectent pas.",
-          "use_rtsp": "À désactiver uniquement si RTSP est désactivé sur l'enregistreur."
+          "use_rtsp": "À désactiver uniquement si RTSP est désactivé sur l'enregistreur.",
+          "prefer_rsa_login": "Ignore la connexion classique et utilise directement RSA-Web. À activer uniquement si l'enregistreur prend en charge la requête RSA."
         }
       }
     }

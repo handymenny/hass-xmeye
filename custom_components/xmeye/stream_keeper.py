@@ -18,7 +18,7 @@ import time
 
 from homeassistant.core import HomeAssistant
 
-from .xmeyelib import LiveStream, MediaFrame, StreamType, XmeyeError
+from .xmeyelib import LiveStream, LoginFailed, MediaFrame, StreamType, XmeyeError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ class ChannelStreamKeeper:
         port: int,
         channel: int,
         sub_stream: bool = True,
+        prefer_rsa: bool = False,
         idle_timeout: float = IDLE_TIMEOUT,
     ) -> None:
         self.hass = hass
@@ -53,6 +54,8 @@ class ChannelStreamKeeper:
         self._username = username
         self._password = password
         self._port = port
+        self._prefer_rsa = prefer_rsa
+        self._auth_blocked_reason: str | None = None
         self._stream_type = StreamType.EXTRA1 if sub_stream else StreamType.MAIN
         self._idle_timeout = idle_timeout
 
@@ -93,6 +96,8 @@ class ChannelStreamKeeper:
             if self._frame is not None and self.frame_age < STALE_AFTER:
                 self.cache_hits += 1
                 return self._frame
+            if self._auth_blocked_reason is not None:
+                return None
             if not self.running:
                 await self._async_start()
             try:
@@ -115,6 +120,7 @@ class ChannelStreamKeeper:
             username=self._username,
             password=self._password,
             port=self._port,
+            prefer_rsa=self._prefer_rsa,
             channel=self.channel,
             stream=self._stream_type,
         )
@@ -132,6 +138,13 @@ class ChannelStreamKeeper:
                     break
         except asyncio.CancelledError:
             raise
+        except LoginFailed as err:
+            self._auth_blocked_reason = str(err)
+            _LOGGER.warning(
+                "Snapshot stream for channel %s was rejected; suppressing reconnects: %s",
+                self.channel,
+                err,
+            )
         except XmeyeError as err:
             _LOGGER.debug("Stream for channel %s dropped: %s", self.channel, err)
             self.restarts += 1

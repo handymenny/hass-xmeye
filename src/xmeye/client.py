@@ -26,7 +26,9 @@ from .exceptions import (
     DeviceSilent,
     LoginFailed,
     NotConnected,
+    ProtocolError,
     UnsupportedFeature,
+    XmeyeError,
 )
 from .models import (
     ChannelStatus,
@@ -41,7 +43,7 @@ from .models import (
     format_time,
     parse_time,
 )
-from .protocol import DvripConnection, Packet, login_payload
+from .protocol import DvripConnection, Packet, authenticate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,6 +76,7 @@ class XmeyeClient:
         port: int = DEFAULT_PORT,
         timeout: float = 10.0,
         keepalive: bool = True,
+        prefer_rsa: bool = False,
         on_alarm: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.host = host
@@ -81,7 +84,9 @@ class XmeyeClient:
         self.username = username
         self._password = password
         self._keepalive_enabled = keepalive
+        self._prefer_rsa = prefer_rsa
         self._on_alarm = on_alarm
+        self._auth_failure: str | None = None
 
         self._conn = DvripConnection(
             host=host, port=port, timeout=timeout, on_event=self._handle_event
@@ -123,14 +128,20 @@ class XmeyeClient:
 
     async def _authenticate(self) -> dict[str, Any]:
         """Open the connection and log in without touching background tasks."""
+        if self._auth_failure is not None:
+            raise LoginFailed(self._auth_failure)
         await self._conn.connect()
-        payload = login_payload(self.username, self._password)
-        reply = await self._conn.request_json(Msg.LOGIN, payload)
+        reply = await authenticate(
+            self._conn, self.username, self._password, prefer_rsa=self._prefer_rsa
+        )
         ret = reply.get("Ret", Ret.UNKNOWN_ERROR)
-        if ret not in OK_CODES:
+        if ret not in OK_CODES and ret != 0:
+            failure = LoginFailed(str(CommandFailed(ret, "Login", reply)))
+            self._auth_failure = str(failure)
             await self._conn.close()
-            raise LoginFailed(str(CommandFailed(ret, "Login", reply)))
+            raise failure
 
+        self._auth_failure = None
         self.login_info = reply
         # The firmware states the interval; keep a margin so the session survives.
         interval = float(reply.get("AliveInterval", 20) or 20)
@@ -211,9 +222,40 @@ class XmeyeClient:
         await self._heal()
         body: dict[str, Any] = {"Name": "", "SessionID": self.session_id}
         body.update(payload or {})
-        reply = await self._conn.request_json(msgid, body, timeout=timeout)
+        name = body.get("Name") or str(msgid)
+        encrypted = (
+            self._conn.data_use_aes
+            and self._conn.communicate_key is not None
+            and msgid not in self._conn.not_encrypt_msg_ids
+        )
+        _LOGGER.debug(
+            "Sending command to %s: msgid=%d, name=%s, session=%s, encrypted=%s",
+            self.host,
+            msgid,
+            name,
+            self.session_id,
+            encrypted,
+        )
+        try:
+            reply = await self._conn.request_json(msgid, body, timeout=timeout)
+        except XmeyeError as err:
+            _LOGGER.debug(
+                "Command to %s failed: msgid=%d, name=%s: %s",
+                self.host,
+                msgid,
+                name,
+                err,
+            )
+            raise
+        _LOGGER.debug(
+            "Command response from %s: msgid=%d, name=%s, ret=%s",
+            self.host,
+            msgid,
+            name,
+            reply.get("Ret"),
+        )
         if check:
-            self._check(reply, body.get("Name") or str(msgid))
+            self._check(reply, name)
         return reply
 
     @staticmethod
@@ -278,6 +320,9 @@ class XmeyeClient:
     async def get_sysinfo(self, name: str, *, check: bool = True) -> Any:
         """Read system information (``SystemInfo``, ``StorageInfo``, ``WorkState``)."""
         reply = await self.command(Msg.SYSINFO, {"Name": name}, check=check)
+        ret = reply.get("Ret")
+        if not check and ret not in OK_CODES:
+            _LOGGER.debug("Recorder does not support SYSINFO section %s: Ret=%s", name, ret)
         return reply.get(name, reply)
 
     async def get_ability(self, name: str, *, check: bool = True) -> Any:
@@ -289,22 +334,38 @@ class XmeyeClient:
     # Device information
     # ------------------------------------------------------------------
 
-    async def device_info(self) -> DeviceInfo:
+    async def device_info(self, *, check: bool = True) -> DeviceInfo:
         """Model, firmware, serial number, channel count, uptime."""
-        return DeviceInfo.from_raw(await self.get_sysinfo("SystemInfo") or {})
+        return DeviceInfo.from_raw(
+            await self.get_sysinfo("SystemInfo", check=check) or {}
+        )
 
-    async def work_state(self) -> WorkState:
+    async def work_state(self, *, check: bool = True) -> WorkState:
         """Instantaneous state: bitrates, recording, alarms, motion."""
-        return WorkState.from_raw(await self.get_sysinfo("WorkState") or {})
+        return WorkState.from_raw(await self.get_sysinfo("WorkState", check=check) or {})
 
-    async def storage(self) -> list[Disk]:
+    async def storage(self, *, check: bool = True) -> list[Disk]:
         """Disks and partitions with the bounds of the recordings on them."""
-        raw = await self.get_sysinfo("StorageInfo") or []
+        raw = await self.get_sysinfo("StorageInfo", check=check) or []
+        if not isinstance(raw, list):
+            if (
+                not check
+                and isinstance(raw, dict)
+                and raw.get("Ret") in (Ret.NO_SUCH_CONFIG, Ret.UNSUPPORTED_VERSION)
+            ):
+                return []
+            raise ProtocolError("Invalid StorageInfo response")
         return [Disk.from_raw(i, item) for i, item in enumerate(raw)]
 
-    async def capabilities(self) -> dict[str, Any]:
+    async def capabilities(self, *, check: bool = True) -> dict[str, Any]:
         """``SystemFunction``: what this firmware can do."""
-        return await self.get_ability("SystemFunction") or {}
+        raw = await self.get_ability("SystemFunction", check=check) or {}
+        if not check and isinstance(raw, dict) and raw.get("Ret") not in OK_CODES:
+            _LOGGER.debug(
+                "Recorder does not support SystemFunction: Ret=%s", raw.get("Ret")
+            )
+            return {}
+        return raw
 
     async def encode_capabilities(self) -> dict[str, Any]:
         """``EncodeCapability``: available streams, resolutions and codecs."""
@@ -314,9 +375,15 @@ class XmeyeClient:
         """``NetWork.NetCommon`` in readable form."""
         return NetworkInfo.from_raw(await self.get_config("NetWork.NetCommon") or {})
 
-    async def channel_titles(self) -> list[str]:
+    async def channel_titles(self, *, check: bool = True) -> list[str]:
         """Channel names."""
-        reply = await self.command(Msg.CONFIG_CHANNELTITLE_GET, {"Name": "ChannelTitle"})
+        reply = await self.command(
+            Msg.CONFIG_CHANNELTITLE_GET, {"Name": "ChannelTitle"}, check=check
+        )
+        if not check and reply.get("Ret") not in OK_CODES:
+            _LOGGER.debug(
+                "Recorder does not support ChannelTitle: Ret=%s", reply.get("Ret")
+            )
         return list(reply.get("ChannelTitle", []) or [])
 
     async def channel_statuses(self) -> list[ChannelStatus]:
@@ -330,9 +397,11 @@ class XmeyeClient:
         """Only channels in the ``Connected`` state."""
         return [c for c in await self.channel_statuses() if c.online]
 
-    async def get_time(self) -> datetime | None:
+    async def get_time(self, *, check: bool = True) -> datetime | None:
         """The recorder's system time."""
-        reply = await self.command(Msg.TIME_QUERY, {"Name": "OPTimeQuery"})
+        reply = await self.command(
+            Msg.TIME_QUERY, {"Name": "OPTimeQuery"}, check=check
+        )
         return parse_time(reply.get("OPTimeQuery"))
 
     async def set_time(self, value: datetime | None = None) -> dict[str, Any]:

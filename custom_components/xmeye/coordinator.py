@@ -16,6 +16,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     CONF_CHANNELS,
+    CONF_PREFER_RSA_LOGIN,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -113,7 +114,10 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
         #: Guards the control session against concurrent calls from services and panel.
         self.lock = asyncio.Lock()
         #: Pan, tilt and zoom from the panel, on a connection of its own.
-        self.ptz = PtzControl(dict(entry.data))
+        self.ptz = PtzControl(
+            dict(entry.data),
+            prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
+        )
         #: The recorder's device in the registry, the parent of every channel.
         self.recorder_device_id: str | None = None
 
@@ -149,17 +153,17 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
         if refresh_slow:
             # Model, channel names and capabilities only change after a firmware update.
             self._static = {
-                "device": await self.client.device_info(),
-                "titles": await self.client.channel_titles(),
-                "capabilities": await self.client.capabilities(),
+                "device": await self.client.device_info(check=False),
+                "titles": await self.client.channel_titles(check=False),
+                "capabilities": await self.client.capabilities(check=False),
             }
             self._slow_due = now + SLOW_REFRESH
 
-        state = await self.client.work_state()
+        state = await self.client.work_state(check=False)
         channels = await self.client.channel_statuses()
         self._flag_new_channels(channels)
-        disks = await self.client.storage()
-        device_time = await self.client.get_time()
+        disks = await self.client.storage(check=False)
+        device_time = await self.client.get_time(check=False)
 
         starts = [p.oldest_record for d in disks for p in d.partitions if p.oldest_record]
         ends = [p.newest_record for d in disks for p in d.partitions if p.newest_record]
@@ -227,6 +231,7 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
             username=entry.data["username"],
             password=entry.data["password"],
             port=entry.data["port"],
+            prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
             channel=channel,
             stream=StreamType.EXTRA1 if use_sub else StreamType.MAIN,
         )
@@ -241,13 +246,16 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
         return frame.payload if frame else None
 
 
-async def async_create_client(hass: HomeAssistant, data: dict[str, Any]) -> XmeyeClient:
+async def async_create_client(
+    hass: HomeAssistant, data: dict[str, Any], *, prefer_rsa: bool = False
+) -> XmeyeClient:
     """Create and verify the connection, translating errors for Home Assistant."""
     client = XmeyeClient(
         data["host"],
         username=data["username"],
         password=data["password"],
         port=data["port"],
+        prefer_rsa=prefer_rsa,
     )
     try:
         await client.login()

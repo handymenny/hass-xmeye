@@ -43,13 +43,15 @@
           "scan_interval": "Aktualisierungsintervall",
           "max_connections": "Maximale Verbindungen des Geräts (TCPMaxConn)",
           "use_rtsp": "RTSP für Livevideo verwenden",
-          "enable_panel": "XMeye-Panel in der Seitenleiste anzeigen"
+          "enable_panel": "XMeye-Panel in der Seitenleiste anzeigen",
+          "prefer_rsa_login": "RSA-Web-Anmeldung bevorzugen"
         },
         "data_description": {
           "stream": "Der Substream ist beim Transkodieren deutlich leichter; der Hauptstream ist 4K.",
           "default_player": "Mit welchem Player das Panel öffnet. Nativ (WebCodecs) hat die geringste Latenz.",
           "max_connections": "Wird in den Rekorder geschrieben. Begrenzt, wie viele Streams gleichzeitig laufen; über 10 hält sich nicht jede Firmware daran.",
-          "use_rtsp": "Nur abschalten, wenn RTSP am Rekorder deaktiviert ist."
+          "use_rtsp": "Nur abschalten, wenn RTSP am Rekorder deaktiviert ist.",
+          "prefer_rsa_login": "Überspringt die normale Anmeldung und verwendet direkt RSA-Web. Nur aktivieren, wenn der Rekorder den RSA-Claim unterstützt."
         }
       }
     }

@@ -217,7 +217,7 @@ RET_MESSAGES: dict[int, str] = {
     117: "Malformed message",
     118: "No permission for the PTZ protocol",
     121: "Could not parse the request",
-    124: "Encryption algorithm error",
+    124: "Password encryption algorithm not supported",
     150: "Saved; takes effect after the recorder restarts",
     202: "Reserved account is not authorised",
     203: "Wrong password",

@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from xmeye import Msg, PtzCommand, XmeyeClient
+from xmeye import LoginFailed, Msg, PtzCommand, XmeyeClient
 
 
 @pytest.fixture
@@ -159,6 +159,25 @@ async def test_a_new_direction_stops_the_old_one_first(control) -> None:
         ("DirectionRight", False),
         ("DirectionRight", True),
     ]
+
+
+async def test_authentication_failure_is_not_retried(control, monkeypatch) -> None:
+    attempts = 0
+
+    class FailedLoginClient(FakeClient):
+        async def login(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise LoginFailed("Ret=205: Account locked")
+
+    monkeypatch.setattr(ptz_module, "XmeyeClient", FailedLoginClient)
+
+    with pytest.raises(LoginFailed, match="Account locked"):
+        await control._send("DirectionLeft")
+    with pytest.raises(LoginFailed, match="Account locked"):
+        await control._send("DirectionLeft")
+
+    assert attempts == 1
 
 
 async def test_a_stop_racing_the_start_stops_that_movement(control) -> None:

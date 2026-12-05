@@ -30,6 +30,7 @@ from .const import (
     ATTR_SPEED,
     ATTR_START,
     ATTR_VALUE,
+    CONF_PREFER_RSA_LOGIN,
     DOMAIN,
     PTZ_DIRECTIONS,
     SERVICE_DOWNLOAD_RECORDING,
@@ -169,6 +170,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             username=entry.data["username"],
             password=entry.data["password"],
             port=entry.data["port"],
+            prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
             channel=call.data[ATTR_CHANNEL],
         )
         try:
@@ -230,6 +232,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             username=entry.data["username"],
             password=entry.data["password"],
             port=entry.data["port"],
+            prefer_rsa=entry.options.get(CONF_PREFER_RSA_LOGIN, False),
         )
         try:
             await talk.start()

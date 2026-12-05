@@ -21,7 +21,7 @@ import asyncio
 import logging
 from typing import Any
 
-from .xmeyelib import PtzCommand, XmeyeClient, XmeyeError
+from .xmeyelib import LoginFailed, PtzCommand, XmeyeClient, XmeyeError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,8 +35,10 @@ HOLD_REPEAT = 0.5
 class PtzControl:
     """One recorder's PTZ: its own connection, and every movement it started."""
 
-    def __init__(self, data: dict[str, Any]) -> None:
+    def __init__(self, data: dict[str, Any], *, prefer_rsa: bool = False) -> None:
         self._data = data
+        self._prefer_rsa = prefer_rsa
+        self._auth_blocked_reason: str | None = None
         self._client: XmeyeClient | None = None
         #: One request at a time on the connection, in the order they were asked.
         self._lock = asyncio.Lock()
@@ -48,6 +50,8 @@ class PtzControl:
 
     async def _send(self, command: str, **kwargs: Any) -> None:
         async with self._lock:
+            if self._auth_blocked_reason is not None:
+                raise LoginFailed(self._auth_blocked_reason)
             for attempt in (1, 2):
                 if self._client is None:
                     self._client = XmeyeClient(
@@ -55,6 +59,7 @@ class PtzControl:
                         username=self._data["username"],
                         password=self._data["password"],
                         port=self._data["port"],
+                        prefer_rsa=self._prefer_rsa,
                     )
                 try:
                     if not self._client.connected:
@@ -63,6 +68,11 @@ class PtzControl:
                         await self._client.login()
                     await self._client.ptz(command, **kwargs)
                     return
+                except LoginFailed as err:
+                    self._auth_blocked_reason = str(err)
+                    client, self._client = self._client, None
+                    await client.close()
+                    raise
                 except XmeyeError:
                     # A connection idle for a long time may have been dropped by
                     # the recorder; one fresh login is worth a try before giving up.
