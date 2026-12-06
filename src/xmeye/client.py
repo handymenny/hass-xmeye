@@ -58,8 +58,9 @@ class XmeyeClient:
     """A control session with the recorder.
 
     One instance holds one TCP connection, sends KeepAlive and issues commands.
-    Open separate connections for video streams and archive downloads: the
-    device is limited by ``TCPMaxConn``, typically ten.
+    Open media sessions separately from this control session. Each media
+    session uses a control connection and a data connection, both of which
+    count toward ``TCPMaxConn`` (typically ten).
 
     ::
 

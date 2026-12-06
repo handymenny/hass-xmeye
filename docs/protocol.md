@@ -588,9 +588,10 @@ a run and only the one holding it acts on it.
 ## 12. Connection limit and CombinMode
 
 `NetWork.NetCommon.TCPMaxConn` caps how many TCP connections the recorder
-accepts at once — 10 on the NBD8008R-U. That, not anything client-side, is the
-ceiling on how many streams a panel can run together: each live view, snapshot
-and archive download is its own connection, plus one control session.
+accepts at once — 10 on the NBD8008R-U. A DVRIP media session uses two
+connections (one control and one data), plus the integration's separate
+control session. RTSP viewers use their own RTSP connections as well, so the
+number of simultaneous viewers and snapshots depends on which paths are active.
 
 The field **is writable** (verified: set to 20, read back 20, restored to 10),
 and the integration exposes it in the options flow. Whether firmware honours a

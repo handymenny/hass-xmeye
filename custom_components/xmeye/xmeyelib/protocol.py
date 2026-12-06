@@ -257,6 +257,13 @@ class DvripConnection:
         self.data_use_aes = False
         self.not_encrypt_msg_ids = frozenset()
 
+    def copy_auth_from(self, other: DvripConnection) -> None:
+        """Share an authenticated control session with its media connection."""
+        self.session = other.session
+        self.communicate_key = other.communicate_key
+        self.data_use_aes = other.data_use_aes
+        self.not_encrypt_msg_ids = other.not_encrypt_msg_ids
+
     # ------------------------------------------------------------------
     # Reading
     # ------------------------------------------------------------------
